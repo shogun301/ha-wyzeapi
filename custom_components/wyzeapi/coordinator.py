@@ -4,15 +4,22 @@ import logging
 from datetime import datetime, timedelta
 from typing import Dict
 
+from aiohttp import ClientError
 from bleak import BleakClient
 from bleak.exc import BleakCharacteristicNotFoundError
 from bleak_retry_connector import establish_connection
-
 from homeassistant.components import bluetooth
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import PlatformNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed, PlatformNotReady
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from wyzeapy.services.lock_service import LockService, Lock
+from wyzeapy.exceptions import AccessTokenError, LoginError, UnknownApiError
+from wyzeapy.services.irrigation_service import (
+    Irrigation,
+    IrrigationRun,
+    IrrigationService,
+)
+from wyzeapy.services.lock_service import Lock, LockService
 
 from .const import YDBLE_LOCK_STATE_UUID, YDBLE_UART_RX_UUID, YDBLE_UART_TX_UUID
 from .token_manager import token_exception_handler
@@ -26,6 +33,39 @@ from .ydble_utils import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class WyzeIrrigationRunCoordinator(DataUpdateCoordinator[IrrigationRun | None]):
+    """Fetch the current sprinkler run once for all runtime sensors."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config_entry: ConfigEntry,
+        irrigation_service: IrrigationService,
+        irrigation: Irrigation,
+    ) -> None:
+        """Initialize the sprinkler runtime coordinator."""
+        super().__init__(
+            hass,
+            _LOGGER,
+            config_entry=config_entry,
+            name=f"{irrigation.nickname} irrigation runtime",
+            update_interval=timedelta(seconds=60),
+        )
+        self.irrigation_service = irrigation_service
+        self.device = irrigation
+
+    async def _async_update_data(self) -> IrrigationRun | None:
+        """Fetch the currently active sprinkler zone."""
+        try:
+            return await self.irrigation_service.get_current_run(self.device)
+        except (AccessTokenError, LoginError) as err:
+            raise ConfigEntryAuthFailed(
+                "Unable to update sprinkler runtime; please re-authenticate"
+            ) from err
+        except (ClientError, TimeoutError, UnknownApiError) as err:
+            raise UpdateFailed("Unable to update sprinkler runtime") from err
 
 
 class WyzeLockBoltCoordinator(DataUpdateCoordinator):

@@ -1,18 +1,13 @@
 """Platform for sensor integration."""
 
-from collections.abc import Callable
 import datetime
 import json
 import logging
+from collections.abc import Callable
+from time import time
 from typing import Any
 
-from wyzeapy import Wyzeapy
-from wyzeapy.services.air_purifier_service import AirPurifier
-from wyzeapy.services.camera_service import Camera
-from wyzeapy.services.irrigation_service import Irrigation, IrrigationService
-from wyzeapy.services.lock_service import Lock
-from wyzeapy.services.switch_service import Switch, SwitchUsageService
-
+import homeassistant.helpers.entity_registry as er
 from homeassistant.components.sensor import (
     RestoreSensor,
     SensorDeviceClass,
@@ -25,16 +20,23 @@ from homeassistant.const import (
     PERCENTAGE,
     EntityCategory,
     UnitOfEnergy,
+    UnitOfTime,
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo
-import homeassistant.helpers.entity_registry as er
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_change,
 )
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from wyzeapy import Wyzeapy
+from wyzeapy.services.air_purifier_service import AirPurifier
+from wyzeapy.services.camera_service import Camera
+from wyzeapy.services.irrigation_service import Irrigation, IrrigationService
+from wyzeapy.services.lock_service import Lock
+from wyzeapy.services.switch_service import Switch, SwitchUsageService
 
 from .const import (
     AIR_PURIFIER_UPDATED,
@@ -44,6 +46,7 @@ from .const import (
     LOCK_UPDATED,
     RESET_BUTTON_PRESSED,
 )
+from .coordinator import WyzeIrrigationRunCoordinator
 from .token_manager import token_exception_handler
 
 _LOGGER = logging.getLogger(__name__)
@@ -107,9 +110,14 @@ async def async_setup_entry(
     irrigation_devices = await irrigation_service.get_irrigations()
 
     # Create sensor entities for each irrigation device
+    irrigation_runtime_sensors = []
     for device in irrigation_devices:
         # Update the device to get its properties
         device = await irrigation_service.update(device)
+        runtime_coordinator = WyzeIrrigationRunCoordinator(
+            hass, config_entry, irrigation_service, device
+        )
+        await runtime_coordinator.async_refresh()
         sensors.extend(
             [
                 WyzeIrrigationRSSI(irrigation_service, device),
@@ -117,8 +125,16 @@ async def async_setup_entry(
                 WyzeIrrigationSSID(irrigation_service, device),
             ]
         )
+        irrigation_runtime_sensors.extend(
+            [
+                WyzeIrrigationStatus(runtime_coordinator),
+                WyzeIrrigationActiveZone(runtime_coordinator),
+                WyzeIrrigationRemainingTime(runtime_coordinator),
+            ]
+        )
 
     async_add_entities(sensors, True)
+    async_add_entities(irrigation_runtime_sensors)
 
 
 class WyzeLockBatterySensor(SensorEntity):
@@ -561,6 +577,98 @@ class WyzeIrrigationBaseSensor(SensorEntity):
     async def async_will_remove_from_hass(self) -> None:
         """Clean up when removed."""
         self._irrigation_service.unregister_updater(self._device)
+
+
+class WyzeIrrigationRuntimeSensor(
+    CoordinatorEntity[WyzeIrrigationRunCoordinator], SensorEntity
+):
+    """Base class for read-only sprinkler runtime sensors."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: WyzeIrrigationRunCoordinator) -> None:
+        """Initialize a sprinkler runtime sensor."""
+        super().__init__(coordinator)
+        self._device = coordinator.device
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device information about this entity."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._device.mac)},
+            name=self._device.nickname,
+            manufacturer="WyzeLabs",
+            model=self._device.product_model,
+            serial_number=self._device.sn,
+            connections={(dr.CONNECTION_NETWORK_MAC, self._device.mac)},
+        )
+
+
+class WyzeIrrigationStatus(WyzeIrrigationRuntimeSensor):
+    """Current sprinkler watering status."""
+
+    _attr_name = "Watering status"
+    _attr_icon = "mdi:sprinkler-variant"
+
+    @property
+    def unique_id(self) -> str:
+        """Return the unique ID."""
+        return f"{self._device.mac}-watering-status"
+
+    @property
+    def native_value(self) -> str:
+        """Return whether a zone is currently watering."""
+        return "watering" if self.coordinator.data is not None else "idle"
+
+
+class WyzeIrrigationActiveZone(WyzeIrrigationRuntimeSensor):
+    """Currently watering sprinkler zone."""
+
+    _attr_name = "Active zone"
+    _attr_icon = "mdi:water-pump"
+
+    @property
+    def unique_id(self) -> str:
+        """Return the unique ID."""
+        return f"{self._device.mac}-active-zone"
+
+    @property
+    def native_value(self) -> str | None:
+        """Return the active zone name."""
+        run = self.coordinator.data
+        if run is None:
+            return None
+        return run.zone_name or f"Zone {run.zone_number}"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return typed metadata for the current run."""
+        run = self.coordinator.data
+        if run is None:
+            return {}
+        return {"zone_number": run.zone_number}
+
+
+class WyzeIrrigationRemainingTime(WyzeIrrigationRuntimeSensor):
+    """Remaining time for the current sprinkler zone."""
+
+    _attr_name = "Watering time remaining"
+    _attr_icon = "mdi:timer-sand"
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+
+    @property
+    def unique_id(self) -> str:
+        """Return the unique ID."""
+        return f"{self._device.mac}-watering-remaining"
+
+    @property
+    def native_value(self) -> int | None:
+        """Return remaining seconds, clamped at zero."""
+        run = self.coordinator.data
+        if run is None or run.end_ts is None:
+            return None
+        return max(int(run.end_ts - time()), 0)
 
 
 class WyzeIrrigationRSSI(WyzeIrrigationBaseSensor):
